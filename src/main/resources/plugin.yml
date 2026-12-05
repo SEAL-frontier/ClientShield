@@ -1,0 +1,27 @@
+name: ClientShield
+version: '${project.version}'
+main: dev.khangplaymusic.clientshield.ClientShield
+api-version: '1.21'
+author: KhangPlayMusic
+description: Detects hacked clients (Meteor, Wurst, LiquidBounce, ThunderHack, ...) by client brand, mod channels and a sign translation probe.
+folia-supported: true
+softdepend: [Geyser-Spigot, floodgate]
+
+commands:
+  clientshield:
+    description: ClientShield admin
+    usage: /clientshield <check <player>|info <player>|reload>
+    aliases: [cshield]
+    permission: clientshield.admin
+
+permissions:
+  clientshield.admin:
+    default: op
+    children:
+      clientshield.alerts: true
+  clientshield.alerts:
+    description: See ClientShield alerts
+    default: op
+  clientshield.bypass:
+    description: Never checked by ClientShield
+    default: false
