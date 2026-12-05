@@ -1,0 +1,91 @@
+# ClientShield - detects hacked clients when players join.
+#
+# Three detection methods:
+#   1. brand    - the client name the game sends on join ("vanilla", "fabric", ...).
+#                 Easy to fake (Meteor's ServerSpoof sends "vanilla"), so it only catches lazy setups.
+#   2. channels - mod network channels the client registers.
+#   3. probe    - a hidden sign trick: the server shows the client a sign for one tick whose text
+#                 is a translation key that only exists inside a hack client. A normal client
+#                 sends the raw key back; a client with that hack installed sends the translated
+#                 text, which proves the hack is installed (even when it's turned off).
+#
+# Clients that keep no Minecraft-readable translations (Wurst, LiquidBounce and closed-source
+# clients like Future, Boze, Sigma) can't be probed: GuardAC's movement/combat checks still
+# catch what they DO. Add keys/keywords below whenever you learn new ones.
+
+# Names are matched case-insensitively against the brand / channel (contains).
+brand-keywords:
+  meteor: Meteor
+  wurst: Wurst
+  liquidbounce: LiquidBounce
+  aristois: Aristois
+  inertia: Inertia
+  raven: Raven
+  boze: Boze
+  sigma: Sigma
+  bleachhack: BleachHack
+  phobos: Phobos
+  doomsday: Doomsday
+  thunderhack: ThunderHack
+  rusherhack: RusherHack
+  futureclient: Future
+  kami: KAMI
+  salhack: SalHack
+  konas: Konas
+  3arthh4ck: 3arthh4ck
+  lambda: Lambda
+  prestige: Prestige
+  novoline: Novoline
+  vape: Vape
+  astolfo: Astolfo
+  tenacity: Tenacity
+  augustus: Augustus
+
+channel-keywords:
+  meteor: Meteor
+  wurst: Wurst
+  liquidbounce: LiquidBounce
+  aristois: Aristois
+  inertia: Inertia
+  boze: Boze
+  bleachhack: BleachHack
+  thunderhack: ThunderHack
+  rusherhack: RusherHack
+  # baritone: Baritone        # pathfinding bot - uncomment to block it too
+
+probe:
+  enabled: true
+  # Seconds after joining before the probe runs (lets the client finish loading).
+  delay-seconds: 6
+  # Seconds to wait for the client's answer before giving up (no answer = no verdict).
+  timeout-seconds: 4
+  # Translation key -> client name. Keys come from each client's own language file.
+  # Up to 4 keys are tested per sign; more keys = more signs (each takes ~1/4 second).
+  keys:
+    key.meteor-client.open-gui: Meteor
+    key.meteor-client.open-commands: Meteor
+    key.category.meteor-client.meteor-client: Meteor
+    descriptions.combat.aura: ThunderHack
+    descriptions.combat.autocrystal: ThunderHack
+
+# Skip Bedrock players (Geyser). Bedrock clients can't run Java hack clients.
+skip-bedrock: true
+
+# What happens on a detection. {player} {client} {method} {detail} {offense}
+actions:
+  alert: "<dark_gray>[<red>ClientShield</red>]</dark_gray> <white>{player}</white> <gray>is using</gray> <red>{client}</red> <gray>({method}: {detail}) - offense #{offense}</gray>"
+  # Punishment ladder (server rule 2 - Cam Hack / Cheat: 14 ngay | 1 thang | Ban vinh vien / Ban IP).
+  # Offense counts are kept per player in plugins/ClientShield/offenses.yml.
+  # Offenses past the last step use the last step again.
+  ladder:
+    1:
+      - "tempban {player} 14d [ClientShield] Vi phạm luật 2 - Cấm Hack/Cheat: dùng client {client} (lần 1: ban 14 ngày)"
+    2:
+      - "tempban {player} 30d [ClientShield] Vi phạm luật 2 - Cấm Hack/Cheat: dùng client {client} (lần 2: ban 1 tháng)"
+    3:
+      - "ban {player} [ClientShield] Vi phạm luật 2 - Cấm Hack/Cheat: dùng client {client} (lần 3: ban vĩnh viễn)"
+      - "banip {player} [ClientShield] Vi phạm luật 2 - Cấm Hack/Cheat (lần 3: ban IP)"
+  # Used only when the ladder above is empty.
+  commands: []
+  # Also write every detection to plugins/ClientShield/detections.log
+  log-file: true
