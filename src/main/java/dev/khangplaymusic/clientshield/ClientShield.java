@@ -53,10 +53,20 @@ public final class ClientShield extends JavaPlugin implements Listener {
 
     private final Map<String, String> brandKeywords = new LinkedHashMap<>();
     private final Map<String, String> channelKeywords = new LinkedHashMap<>();
+    /** Translation keys -> client name (sent as translatable text). */
     private final Map<String, String> probeKeys = new LinkedHashMap<>();
+    /** Key-binding names -> client name (sent as keybind text: a client that registered the binding shows its key). */
+    private final Map<String, String> probeKeybinds = new LinkedHashMap<>();
+    /** Everything the probe sends, in order. */
+    private final List<ProbeKey> probeAll = new ArrayList<>();
+    private BehaviorChecks behavior;
+    private String behaviorState = "off";
+
+    private record ProbeKey(String key, boolean keybind, String client) {
+    }
     private boolean probeEnabled, skipBedrock, logFile;
     private long probeDelayTicks, probeTimeoutMs;
-    private String alertFormat;
+    private String alertFormat, behaviorFormat;
     private List<String> actionCommands;
     private final java.util.TreeMap<Integer, List<String>> ladder = new java.util.TreeMap<>();
     private File offensesFile;
@@ -84,8 +94,54 @@ public final class ClientShield extends JavaPlugin implements Listener {
             geyserApi = null;
         }
         getServer().getPluginManager().registerEvents(this, this);
+        // other plugins (anti-cheats) may load after us: decide on behaviour checks once everything is up
+        Bukkit.getGlobalRegionScheduler().runDelayed(this, t -> applyBehavior(), 1L);
         getLogger().info("Loaded " + brandKeywords.size() + " brand keywords, " + channelKeywords.size()
-                + " channel keywords, " + probeKeys.size() + " probe keys.");
+                + " channel keywords, " + probeAll.size() + " probe keys (" + probeKeybinds.size() + " keybinds).");
+    }
+
+    @Override
+    public void onDisable() {
+        if (behavior != null) behavior.stop();
+    }
+
+    /** Behaviour checks: on, off, or "auto" = on unless another anti-cheat is installed. */
+    private void applyBehavior() {
+        if (behavior != null) { behavior.stop(); behavior = null; }
+        String mode = getConfig().getString("behavior.enabled", "auto").toLowerCase(Locale.ROOT);
+        String other = BehaviorChecks.otherAntiCheat();
+        boolean on = mode.equals("true") || (mode.equals("auto") && other == null);
+        if (on) {
+            behavior = new BehaviorChecks(this);
+            ConfigurationSection sec = getConfig().getConfigurationSection("behavior");
+            behavior.load(sec != null ? sec : getConfig().createSection("behavior"));
+            behavior.start();
+            behaviorState = "on";
+            getLogger().info("Behaviour checks ON (Reach, KillAura, AutoClicker, Fly, Speed).");
+        } else {
+            behaviorState = mode.equals("false") ? "off (config)" : "off (" + other + " handles movement/combat)";
+            getLogger().info("Behaviour checks " + behaviorState + ".");
+        }
+    }
+
+    boolean isExempt(Player p) {
+        return exempt(p);
+    }
+
+    void behaviorAlert(Player p, String check, String info, double vl) {
+        String v = String.format(Locale.ROOT, "%.1f", vl);
+        String raw = behaviorFormat.replace("{player}", p.getName()).replace("{check}", check)
+                .replace("{info}", info).replace("{vl}", v);
+        Component msg;
+        try { msg = MiniMessage.miniMessage().deserialize(raw); } catch (Exception ex) { msg = Component.text(raw); }
+        getLogger().info(p.getName() + " failed " + check + " (" + info + ") [VL " + v + "]");
+        for (Player staff : Bukkit.getOnlinePlayers()) {
+            if (staff.hasPermission("clientshield.alerts")) staff.sendMessage(msg);
+        }
+    }
+
+    void behaviorPunish(Player p, String check, String info) {
+        p.getScheduler().run(this, t -> detect(p, "cheating (" + check + ")", "behavior", info), null);
     }
 
     private void loadSettings() {
@@ -94,6 +150,12 @@ public final class ClientShield extends JavaPlugin implements Listener {
         readMap(c.getConfigurationSection("brand-keywords"), brandKeywords, true);
         readMap(c.getConfigurationSection("channel-keywords"), channelKeywords, true);
         readMap(c.getConfigurationSection("probe.keys"), probeKeys, false);
+        readMap(c.getConfigurationSection("probe.keybinds"), probeKeybinds, false);
+        probeAll.clear();
+        probeKeybinds.forEach((k, v) -> probeAll.add(new ProbeKey(k, true, v)));
+        probeKeys.forEach((k, v) -> probeAll.add(new ProbeKey(k, false, v)));
+        behaviorFormat = c.getString("behavior.alert",
+                "[ClientShield] {player} failed {check} ({info}) [VL {vl}]");
         probeEnabled = c.getBoolean("probe.enabled", true);
         probeDelayTicks = Math.max(1, Math.round(c.getDouble("probe.delay-seconds", 6) * 20));
         probeTimeoutMs = Math.round(c.getDouble("probe.timeout-seconds", 4) * 1000);
@@ -152,7 +214,7 @@ public final class ClientShield extends JavaPlugin implements Listener {
         caught.remove(p.getUniqueId());
         // the brand is known before join on 1.20.2+, but give it a moment either way
         p.getScheduler().runDelayed(this, t -> scan(p), null, 20L);
-        if (probeEnabled && !probeKeys.isEmpty()) {
+        if (probeEnabled && !probeAll.isEmpty()) {
             p.getScheduler().runDelayed(this, t -> startProbe(p, null), null, probeDelayTicks);
         }
     }
@@ -195,7 +257,7 @@ public final class ClientShield extends JavaPlugin implements Listener {
     // ------------------------------------------------------------------ sign translation probe
 
     private static final class Probe {
-        final List<List<String>> batches = new ArrayList<>();
+        final List<List<ProbeKey>> batches = new ArrayList<>();
         int index;
         BlockPosition pos;
         Location loc;
@@ -210,7 +272,7 @@ public final class ClientShield extends JavaPlugin implements Listener {
         if (exempt(p) && requester == null) return;
         Probe probe = new Probe();
         probe.requester = requester;
-        List<String> keys = new ArrayList<>(probeKeys.keySet());
+        List<ProbeKey> keys = new ArrayList<>(probeAll);
         for (int i = 0; i < keys.size(); i += 4) probe.batches.add(keys.subList(i, Math.min(keys.size(), i + 4)));
         probes.put(p.getUniqueId(), probe);
         sendBatch(p, probe);
@@ -218,7 +280,7 @@ public final class ClientShield extends JavaPlugin implements Listener {
 
     private void sendBatch(Player p, Probe probe) {
         if (!p.isOnline()) { probes.remove(p.getUniqueId()); return; }
-        List<String> batch = probe.batches.get(probe.index);
+        List<ProbeKey> batch = probe.batches.get(probe.index);
 
         // a spot right above the player's head, inside the sign-editing range
         Location base = p.getLocation().getBlock().getLocation().add(0, 2, 0);
@@ -231,7 +293,14 @@ public final class ClientShield extends JavaPlugin implements Listener {
         Sign sign = (Sign) signData.createBlockState();
         SignSide front = sign.getSide(Side.FRONT);
         for (int i = 0; i < 4; i++) {
-            front.line(i, i < batch.size() ? Component.translatable(batch.get(i)) : Component.empty());
+            Component line = Component.empty();
+            if (i < batch.size()) {
+                ProbeKey k = batch.get(i);
+                // keybind text shows the bound key if the client registered that key binding,
+                // otherwise it falls back to the raw name; translatable text shows a translation if one exists
+                line = k.keybind() ? Component.keybind(k.key()) : Component.translatable(k.key());
+            }
+            front.line(i, line);
         }
         p.sendBlockChange(base, signData);
         p.sendBlockUpdate(base, sign);
@@ -262,15 +331,15 @@ public final class ClientShield extends JavaPlugin implements Listener {
         if (probe == null || !e.getEditedBlockPosition().equals(probe.pos)) return;
         e.setCancelled(true);
 
-        List<String> batch = probe.batches.get(probe.index);
+        List<ProbeKey> batch = probe.batches.get(probe.index);
         List<Component> lines = e.lines();
         String found = null, detail = null;
         for (int i = 0; i < batch.size() && i < lines.size(); i++) {
-            String key = batch.get(i);
+            ProbeKey k = batch.get(i);
             String got = PLAIN.serialize(lines.get(i)).trim();
-            if (!got.isEmpty() && !got.equals(key)) {
-                found = probeKeys.get(key);
-                detail = key + " -> \"" + got + "\"";
+            if (!got.isEmpty() && !got.equals(k.key())) {
+                found = k.client();
+                detail = (k.keybind() ? "keybind " : "") + k.key() + " -> \"" + got + "\"";
                 break;
             }
         }
@@ -286,8 +355,8 @@ public final class ClientShield extends JavaPlugin implements Listener {
             p.getScheduler().runDelayed(this, t -> sendBatch(p, probe), null, 3L);
         } else {
             probes.remove(p.getUniqueId());
-            lastResult.put(p.getUniqueId(), "clean (" + probeKeys.size() + " keys)");
-            if (probe.requester != null) probe.requester.sendMessage("§a" + p.getName() + " passed the probe (" + probeKeys.size() + " keys).");
+            lastResult.put(p.getUniqueId(), "clean (" + probeAll.size() + " keys)");
+            if (probe.requester != null) probe.requester.sendMessage("§a" + p.getName() + " passed the probe (" + probeAll.size() + " keys).");
         }
     }
 
@@ -342,8 +411,9 @@ public final class ClientShield extends JavaPlugin implements Listener {
         switch (sub) {
             case "reload" -> {
                 loadSettings();
+                applyBehavior();
                 sender.sendMessage("§aClientShield reloaded: " + brandKeywords.size() + " brand, "
-                        + channelKeywords.size() + " channel, " + probeKeys.size() + " probe keys.");
+                        + channelKeywords.size() + " channel, " + probeAll.size() + " probe keys. Behaviour checks: " + behaviorState);
             }
             case "check", "info" -> {
                 if (args.length < 2) { sender.sendMessage("§e/" + label + " " + sub + " <player>"); return true; }
@@ -353,7 +423,8 @@ public final class ClientShield extends JavaPlugin implements Listener {
                     sender.sendMessage("§b" + t.getName() + "§7: brand §f" + t.getClientBrandName()
                             + "§7, bedrock §f" + isBedrock(t)
                             + "§7, channels §f" + String.join(", ", t.getListeningPluginChannels())
-                            + "§7, last probe §f" + lastResult.getOrDefault(t.getUniqueId(), "none"));
+                            + "§7, last probe §f" + lastResult.getOrDefault(t.getUniqueId(), "none")
+                            + "§7, behaviour checks §f" + behaviorState);
                 } else {
                     caught.remove(t.getUniqueId());
                     sender.sendMessage("§7Probing §f" + t.getName() + "§7...");
