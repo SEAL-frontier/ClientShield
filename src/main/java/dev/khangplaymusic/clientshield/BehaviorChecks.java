@@ -13,6 +13,9 @@ import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
 import org.bukkit.event.HandlerList;
 import org.bukkit.event.Listener;
+import org.bukkit.event.block.BlockBreakEvent;
+import org.bukkit.event.block.BlockDamageEvent;
+import org.bukkit.event.block.BlockPlaceEvent;
 import org.bukkit.event.entity.EntityDamageByEntityEvent;
 import org.bukkit.event.entity.EntityDamageEvent;
 import org.bukkit.event.player.PlayerJoinEvent;
@@ -48,9 +51,9 @@ final class BehaviorChecks implements Listener {
     private final ClientShield plugin;
     private final Map<UUID, Data> data = new ConcurrentHashMap<>();
 
-    private boolean reachOn, auraOn, cpsOn, flyOn, speedOn, punishOn;
-    private double maxReach, maxAngle, maxBps, iceMult, speedBonus, vlDecay, punishVl;
-    private int maxCps, maxHover, speedWindows;
+    private boolean reachOn, auraOn, cpsOn, flyOn, speedOn, punishOn, kbOn, placeOn, breakOn;
+    private double maxReach, maxAngle, maxBps, iceMult, speedBonus, vlDecay, punishVl, kbMinRatio, breakMinRatio;
+    private int maxCps, maxHover, speedWindows, kbHits, maxPlaces;
     private long graceJoin, graceTeleport, graceVelocity;
 
     BehaviorChecks(ClientShield plugin) {
@@ -80,6 +83,13 @@ final class BehaviorChecks implements Listener {
         iceMult = c.getDouble("speed.ice-multiplier", 2.2);
         speedBonus = c.getDouble("speed.speed-effect-bonus", 0.2);
         speedWindows = c.getInt("speed.windows-before-flag", 2);
+        kbOn = c.getBoolean("velocity.enabled", true);
+        kbMinRatio = c.getDouble("velocity.min-taken", 0.15);
+        kbHits = c.getInt("velocity.hits-before-flag", 3);
+        placeOn = c.getBoolean("fastplace.enabled", true);
+        maxPlaces = c.getInt("fastplace.max-per-second", 16);
+        breakOn = c.getBoolean("fastbreak.enabled", true);
+        breakMinRatio = c.getDouble("fastbreak.min-time", 0.7);
         vlDecay = c.getDouble("vl-decay", 1.0);
         punishOn = c.getBoolean("punish.enabled", false);
         punishVl = c.getDouble("punish.vl", 40);
@@ -106,7 +116,7 @@ final class BehaviorChecks implements Listener {
     @EventHandler(priority = EventPriority.MONITOR)
     public void onJoin(PlayerJoinEvent e) {
         Data d = new Data(e.getPlayer());
-        d.grace(graceJoin);
+        d.grace(graceJoin); d.teleGraceUntil = System.currentTimeMillis() + graceJoin;
         data.put(e.getPlayer().getUniqueId(), d);
     }
 
@@ -119,7 +129,7 @@ final class BehaviorChecks implements Listener {
     public void onTeleport(PlayerTeleportEvent e) {
         Data d = data.get(e.getPlayer().getUniqueId());
         if (d == null) return;
-        d.grace(graceTeleport);
+        d.grace(graceTeleport); d.teleGraceUntil = System.currentTimeMillis() + graceTeleport;
         d.lastGood = e.getTo();
         d.resetMovement();
     }
@@ -128,15 +138,109 @@ final class BehaviorChecks implements Listener {
     public void onRespawn(PlayerRespawnEvent e) {
         Data d = data.get(e.getPlayer().getUniqueId());
         if (d == null) return;
-        d.grace(graceTeleport);
+        d.grace(graceTeleport); d.teleGraceUntil = System.currentTimeMillis() + graceTeleport;
         d.lastGood = e.getRespawnLocation();
         d.resetMovement();
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onVelocity(PlayerVelocityEvent e) {
+        Player p = e.getPlayer();
+        Data d = data.get(p.getUniqueId());
+        if (d == null) return;
+        long now = System.currentTimeMillis();
+        boolean wasExempt = now < d.teleGraceUntil;
+        d.grace(graceVelocity);
+        // knockback from a melee hit: check how far the player actually got pushed
+        if (kbOn && !wasExempt && now - d.lastMeleeTaken < 100) checkKnockback(p, d, e.getVelocity());
+    }
+
+    /** Anti-knockback (Drip "Velocity", Wurst AntiKnockback...): the player barely moves after being hit. */
+    private void checkKnockback(Player p, Data d, Vector kb) {
+        double horiz = Math.hypot(kb.getX(), kb.getZ());
+        int ping = p.getPing();
+        if (horiz < 0.2 || ping > 400 || movementExempt(p) || nearClimbOrFluid(p.getLocation())) return;
+        // the client only reports its pushed position one round-trip later
+        long delay = 5L + (long) Math.ceil(ping / 50.0) + 2L;
+        Vector dir = new Vector(kb.getX(), 0, kb.getZ()).normalize();
+        if (blocked(p.getLocation(), dir)) return;
+        Location start = p.getLocation().clone();
+        // expected push over 5 ticks with ground friction (0.546) - the smaller, safer estimate
+        double expected = horiz * (1 + 0.546 + 0.298 + 0.163 + 0.089);
+        // onMove records the furthest the player gets pushed along the knockback direction
+        final Object token = new Object();
+        d.kbToken = token;
+        d.kbStart = start;
+        d.kbDir = dir;
+        d.kbMax = 0;
+        p.getScheduler().runDelayed(plugin, t -> {
+            if (d.kbToken != token) return;          // a newer hit took over this window
+            d.kbToken = null;
+            Location now = p.getLocation();
+            if (now.getWorld() != start.getWorld() || movementExempt(p) || blocked(now, dir)) return;
+            double ratio = d.kbMax / expected;
+            if (ratio < kbMinRatio) {
+                if (++d.kbLow >= kbHits) {
+                    flag(p, d, "Velocity", String.format(Locale.ROOT, "took %.0f%% knockback (%d hits in a row)",
+                            Math.max(0, ratio) * 100, d.kbLow), 3);
+                    d.kbLow = 0;
+                }
+            } else d.kbLow = 0;
+        }, null, delay);
+    }
+
+    /** A wall in the push direction legitimately stops knockback. */
+    private static boolean blocked(Location l, Vector dir) {
+        for (double y = 0.1; y <= 1.7; y += 0.8) {
+            Block b = l.clone().add(dir.getX() * 0.8, y, dir.getZ() * 0.8).getBlock();
+            if (!b.isPassable()) return true;
+        }
+        return false;
+    }
+
+    // ------------------------------------------------------------------ blocks
+
+    @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
+    public void onPlace(BlockPlaceEvent e) {
+        if (!placeOn) return;
+        Player p = e.getPlayer();
+        Data d = data.get(p.getUniqueId());
+        if (d == null || skip(p)) return;
+        long now = System.currentTimeMillis();
+        d.places.addLast(now);
+        while (!d.places.isEmpty() && now - d.places.peekFirst() > 1000) d.places.pollFirst();
+        if (d.places.size() > maxPlaces) {
+            flag(p, d, "FastPlace", d.places.size() + "/" + maxPlaces + " blocks per second", 1);
+            e.setCancelled(true);
+        }
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onStartBreak(BlockDamageEvent e) {
         Data d = data.get(e.getPlayer().getUniqueId());
-        if (d != null) d.grace(graceVelocity);
+        if (d == null) return;
+        d.breakBlock = e.getBlock().getLocation();
+        d.breakStart = System.currentTimeMillis();
+    }
+
+    @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
+    public void onBreak(BlockBreakEvent e) {
+        if (!breakOn) return;
+        Player p = e.getPlayer();
+        Data d = data.get(p.getUniqueId());
+        if (d == null || skip(p)) return;
+        Block b = e.getBlock();
+        float perTick = b.getBreakSpeed(p);          // includes tool, enchants, Haste, water, air
+        if (perTick <= 0 || perTick >= 1) return;     // unbreakable or instant-break
+        if (d.breakBlock == null || !d.breakBlock.equals(b.getLocation())) return;
+        long expectedMs = (long) Math.ceil(1.0 / perTick) * 50L;
+        long took = System.currentTimeMillis() - d.breakStart;
+        if (expectedMs >= 200 && took < expectedMs * breakMinRatio) {
+            flag(p, d, "FastBreak", String.format(Locale.ROOT, "broke %s in %dms, needs ~%dms",
+                    b.getType().name().toLowerCase(Locale.ROOT), took, expectedMs), 2);
+            e.setCancelled(true);
+        }
+        d.breakBlock = null;
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
@@ -144,6 +248,7 @@ final class BehaviorChecks implements Listener {
         if (!(e.getEntity() instanceof Player p)) return;
         Data d = data.get(p.getUniqueId());
         var cause = e.getCause();
+        if (d != null && cause == EntityDamageEvent.DamageCause.ENTITY_ATTACK) d.lastMeleeTaken = System.currentTimeMillis();
         if (d != null && (cause == EntityDamageEvent.DamageCause.ENTITY_EXPLOSION
                 || cause == EntityDamageEvent.DamageCause.BLOCK_EXPLOSION)) d.grace(graceVelocity * 2);
     }
@@ -223,6 +328,10 @@ final class BehaviorChecks implements Listener {
         if (d == null) return;
         Location from = e.getFrom(), to = e.getTo();
         if (from.getWorld() != to.getWorld()) { d.resetMovement(); return; }
+        if (d.kbToken != null && d.kbStart.getWorld() == to.getWorld()) {
+            double push = (to.getX() - d.kbStart.getX()) * d.kbDir.getX() + (to.getZ() - d.kbStart.getZ()) * d.kbDir.getZ();
+            if (push > d.kbMax) d.kbMax = push;
+        }
 
         long now = System.currentTimeMillis();
         boolean exempt = now < d.graceUntil || movementExempt(p);
@@ -330,9 +439,15 @@ final class BehaviorChecks implements Listener {
     private static final class Data {
         volatile double vl;
         boolean punished;
-        long graceUntil, lastIce, lastHitAt;
+        long graceUntil, teleGraceUntil, lastIce, lastHitAt, lastMeleeTaken, breakStart;
+        volatile int kbLow;
+        volatile Object kbToken;
+        volatile Location kbStart;
+        volatile Vector kbDir;
+        volatile double kbMax;
         UUID lastTarget;
-        Location lastGood;
+        Location lastGood, breakBlock;
+        final ArrayDeque<Long> places = new ArrayDeque<>();
         long windowStart = System.currentTimeMillis();
         double windowDist;
         boolean windowExempt = true;

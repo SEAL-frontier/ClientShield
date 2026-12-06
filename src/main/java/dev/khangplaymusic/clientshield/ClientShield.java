@@ -337,7 +337,10 @@ public final class ClientShield extends JavaPlugin implements Listener {
         for (int i = 0; i < batch.size() && i < lines.size(); i++) {
             ProbeKey k = batch.get(i);
             String got = PLAIN.serialize(lines.get(i)).trim();
-            if (!got.isEmpty() && !got.equals(k.key())) {
+            // a clean client echoes the raw key, but the sign may cut it short to fit the line width,
+            // so a long-enough prefix of the key is still the raw key, not a translation or bound key
+            boolean rawEcho = got.equals(k.key()) || (got.length() >= 8 && k.key().startsWith(got));
+            if (!got.isEmpty() && !rawEcho) {
                 found = k.client();
                 detail = (k.keybind() ? "keybind " : "") + k.key() + " -> \"" + got + "\"";
                 break;
