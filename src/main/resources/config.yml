@@ -8,9 +8,10 @@
 #                  is a translation key or key-binding name that only exists inside a hack client.
 #                  A normal client sends the raw name back; a client with that hack installed sends
 #                  the translated text / bound key, which proves it is installed (even when turned off).
-#   4. behaviour - built-in Reach, KillAura, AutoClicker, Fly and Speed checks that catch clients the
-#                  probe can't see (Wurst, LiquidBounce, closed-source clients like Future, Boze, Sigma)
-#                  by what they DO. Turned off automatically when another anti-cheat is installed.
+#   4. behaviour - built-in Reach, KillAura, AutoClicker, Fly, Speed, Velocity, FastPlace and FastBreak
+#                  checks that catch clients the probe can't see (Wurst, LiquidBounce, closed-source
+#                  clients like Future, Boze, Sigma, and injected ghost clients like Drip) by what they
+#                  DO. Turned off automatically when another anti-cheat is installed.
 # Add keys/keywords below whenever you learn new ones.
 
 # Names are matched case-insensitively against the brand / channel (contains).
@@ -97,6 +98,18 @@ behavior:
     ice-multiplier: 2.2
     speed-effect-bonus: 0.2    # +20% per Speed level
     windows-before-flag: 2     # seconds in a row over the limit
+  # The three checks below target ghost/injected clients such as Drip (drip.gg), which run inside
+  # Lunar/Feather/Forge/Fabric/vanilla and leave no brand, channel or key binding to probe.
+  velocity:
+    enabled: true
+    min-taken: 0.15            # flag when a hit pushes the player less than 15% of normal knockback
+    hits-before-flag: 3        # hits in a row (walls, water, ladders and high ping are skipped)
+  fastplace:
+    enabled: true
+    max-per-second: 16         # blocks placed per second (fast legit bridging is ~10-12)
+  fastbreak:
+    enabled: true
+    min-time: 0.7              # flag breaking a block in less than 70% of the time it needs
   vl-decay: 1.0                # violation level lost every 10 seconds
   # Hits/moves are always cancelled or set back. Optionally also run the punishment ladder below
   # once a player's behaviour VL reaches this value.
