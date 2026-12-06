@@ -1,17 +1,17 @@
 # ClientShield - detects hacked clients when players join.
 #
-# Three detection methods:
-#   1. brand    - the client name the game sends on join ("vanilla", "fabric", ...).
-#                 Easy to fake (Meteor's ServerSpoof sends "vanilla"), so it only catches lazy setups.
-#   2. channels - mod network channels the client registers.
-#   3. probe    - a hidden sign trick: the server shows the client a sign for one tick whose text
-#                 is a translation key that only exists inside a hack client. A normal client
-#                 sends the raw key back; a client with that hack installed sends the translated
-#                 text, which proves the hack is installed (even when it's turned off).
-#
-# Clients that keep no Minecraft-readable translations (Wurst, LiquidBounce and closed-source
-# clients like Future, Boze, Sigma) can't be probed: GuardAC's movement/combat checks still
-# catch what they DO. Add keys/keywords below whenever you learn new ones.
+# Detection methods:
+#   1. brand     - the client name the game sends on join ("vanilla", "fabric", ...).
+#                  Easy to fake (Meteor's ServerSpoof sends "vanilla"), so it only catches lazy setups.
+#   2. channels  - mod network channels the client registers.
+#   3. probe     - a hidden sign trick: the server shows the client a sign for one tick whose text
+#                  is a translation key or key-binding name that only exists inside a hack client.
+#                  A normal client sends the raw name back; a client with that hack installed sends
+#                  the translated text / bound key, which proves it is installed (even when turned off).
+#   4. behaviour - built-in Reach, KillAura, AutoClicker, Fly and Speed checks that catch clients the
+#                  probe can't see (Wurst, LiquidBounce, closed-source clients like Future, Boze, Sigma)
+#                  by what they DO. Turned off automatically when another anti-cheat is installed.
+# Add keys/keywords below whenever you learn new ones.
 
 # Names are matched case-insensitively against the brand / channel (contains).
 brand-keywords:
@@ -67,6 +67,43 @@ probe:
     key.category.meteor-client.meteor-client: Meteor
     descriptions.combat.aura: ThunderHack
     descriptions.combat.autocrystal: ThunderHack
+  # Key-binding name -> client name. A client that registered the binding shows its bound key
+  # (e.g. "Right Shift") instead of the raw name - works even if the hack ships no translations.
+  keybinds:
+    key.meteor-client.open-gui: Meteor
+    key.meteor-client.open-commands: Meteor
+    key.wurst.zoom: Wurst            # older Wurst builds registered their zoom key this way
+
+# Built-in movement/combat checks (catch Wurst, LiquidBounce and closed-source clients by behaviour).
+behavior:
+  # auto  = on, unless another anti-cheat (GuardAC, Grim, Vulcan, NoCheatPlus, ...) is installed
+  # true  = always on      false = always off
+  enabled: auto
+  reach:
+    enabled: true
+    max-reach: 3.6             # blocks from the eyes to the target's hitbox (vanilla survival ~3.0)
+  killaura:
+    enabled: true
+    max-angle: 75              # degrees between where the player looks and what they hit
+  autoclicker:
+    enabled: true
+    max-cps: 20                # hits per second
+  fly:
+    enabled: true
+    max-hover-moves: 20        # moves in a row in the air without falling, far from any block
+  speed:
+    enabled: true
+    max-bps: 9.0               # horizontal blocks per second (sprint-jumping is ~7.1)
+    ice-multiplier: 2.2
+    speed-effect-bonus: 0.2    # +20% per Speed level
+    windows-before-flag: 2     # seconds in a row over the limit
+  vl-decay: 1.0                # violation level lost every 10 seconds
+  # Hits/moves are always cancelled or set back. Optionally also run the punishment ladder below
+  # once a player's behaviour VL reaches this value.
+  punish:
+    enabled: false
+    vl: 40
+  alert: "<dark_gray>[<red>ClientShield</red>]</dark_gray> <white>{player}</white> <gray>failed</gray> <red>{check}</red> <gray>({info})</gray> <dark_gray>[VL {vl}]</dark_gray>"
 
 # Skip Bedrock players (Geyser). Bedrock clients can't run Java hack clients.
 skip-bedrock: true
@@ -74,17 +111,17 @@ skip-bedrock: true
 # What happens on a detection. {player} {client} {method} {detail} {offense}
 actions:
   alert: "<dark_gray>[<red>ClientShield</red>]</dark_gray> <white>{player}</white> <gray>is using</gray> <red>{client}</red> <gray>({method}: {detail}) - offense #{offense}</gray>"
-  # Punishment ladder (server rule 2 - Cam Hack / Cheat: 14 ngay | 1 thang | Ban vinh vien / Ban IP).
-  # Offense counts are kept per player in plugins/ClientShield/offenses.yml.
-  # Offenses past the last step use the last step again.
+  # Punishment ladder: console commands by offense number (counts kept per player in
+  # plugins/ClientShield/offenses.yml). Offenses past the last step reuse the last step.
+  # Works with EssentialsX / vanilla ban commands; swap in LiteBans etc. if you use them.
   ladder:
     1:
-      - "tempban {player} 14d [ClientShield] Vi phạm luật 2 - Cấm Hack/Cheat: dùng client {client} (lần 1: ban 14 ngày)"
+      - "tempban {player} 14d [ClientShield] Hacked client detected: {client} (offense 1: 14 days)"
     2:
-      - "tempban {player} 30d [ClientShield] Vi phạm luật 2 - Cấm Hack/Cheat: dùng client {client} (lần 2: ban 1 tháng)"
+      - "tempban {player} 30d [ClientShield] Hacked client detected: {client} (offense 2: 30 days)"
     3:
-      - "ban {player} [ClientShield] Vi phạm luật 2 - Cấm Hack/Cheat: dùng client {client} (lần 3: ban vĩnh viễn)"
-      - "banip {player} [ClientShield] Vi phạm luật 2 - Cấm Hack/Cheat (lần 3: ban IP)"
+      - "ban {player} [ClientShield] Hacked client detected: {client} (offense 3: permanent)"
+      - "banip {player} [ClientShield] Hacked client detected (offense 3: IP ban)"
   # Used only when the ladder above is empty.
   commands: []
   # Also write every detection to plugins/ClientShield/detections.log
