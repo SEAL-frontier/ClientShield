@@ -3,6 +3,7 @@ package dev.khangplaymusic.clientshield;
 import org.bukkit.Bukkit;
 import org.bukkit.GameMode;
 import org.bukkit.Location;
+import org.bukkit.World;
 import org.bukkit.Material;
 import org.bukkit.Tag;
 import org.bukkit.block.Block;
@@ -130,7 +131,7 @@ final class BehaviorChecks implements Listener {
         Data d = data.get(e.getPlayer().getUniqueId());
         if (d == null) return;
         d.grace(graceTeleport); d.teleGraceUntil = System.currentTimeMillis() + graceTeleport;
-        d.lastGood = e.getTo();
+        d.setLastGood(e.getTo());
         d.resetMovement();
     }
 
@@ -139,7 +140,7 @@ final class BehaviorChecks implements Listener {
         Data d = data.get(e.getPlayer().getUniqueId());
         if (d == null) return;
         d.grace(graceTeleport); d.teleGraceUntil = System.currentTimeMillis() + graceTeleport;
-        d.lastGood = e.getRespawnLocation();
+        d.setLastGood(e.getRespawnLocation());
         d.resetMovement();
     }
 
@@ -159,7 +160,9 @@ final class BehaviorChecks implements Listener {
     private void checkKnockback(Player p, Data d, Vector kb) {
         double horiz = Math.hypot(kb.getX(), kb.getZ());
         int ping = p.getPing();
-        if (horiz < 0.2 || ping > 400 || movementExempt(p) || nearClimbOrFluid(p.getLocation())) return;
+        if (horiz < 0.2 || ping > 400 || movementExempt(p)) return;
+        Location here = p.getLocation();
+        if (nearClimbOrFluid(here.getWorld(), here.getX(), here.getY(), here.getZ())) return;
         // the client only reports its pushed position one round-trip later
         long delay = 5L + (long) Math.ceil(ping / 50.0) + 2L;
         Vector dir = new Vector(kb.getX(), 0, kb.getZ()).normalize();
@@ -327,22 +330,33 @@ final class BehaviorChecks implements Listener {
         Data d = data.get(p.getUniqueId());
         if (d == null) return;
         Location from = e.getFrom(), to = e.getTo();
-        if (from.getWorld() != to.getWorld()) { d.resetMovement(); return; }
-        if (d.kbToken != null && d.kbStart.getWorld() == to.getWorld()) {
-            double push = (to.getX() - d.kbStart.getX()) * d.kbDir.getX() + (to.getZ() - d.kbStart.getZ()) * d.kbDir.getZ();
+        double tx = to.getX(), ty = to.getY(), tz = to.getZ();
+        // most move packets are head turns only: nothing to check
+        if (tx == from.getX() && ty == from.getY() && tz == from.getZ()) return;
+        World world = to.getWorld();
+        if (from.getWorld() != world) { d.resetMovement(); return; }
+        if (d.kbToken != null && d.kbStart.getWorld() == world) {
+            double push = (tx - d.kbStart.getX()) * d.kbDir.getX() + (tz - d.kbStart.getZ()) * d.kbDir.getZ();
             if (push > d.kbMax) d.kbMax = push;
         }
+        if (!speedOn && !flyOn) return;
 
         long now = System.currentTimeMillis();
-        boolean exempt = now < d.graceUntil || movementExempt(p);
-        if (iceBelow(to)) d.lastIce = now;
-        boolean grounded = nearSolid(to);
-        if (grounded && !exempt) d.lastGood = to.clone();
+        if (now < d.graceUntil || movementExempt(p)) {
+            // exempt: no block scans at all, just keep the counters honest
+            d.windowExempt = true;
+            d.hoverMoves = 0;
+            if (speedOn && now - d.windowStart >= 1000) d.resetWindow(now);
+            return;
+        }
+        int bx = floor(tx), bz = floor(tz);
+        boolean grounded = nearSolid(world, tx, ty, tz);
+        if (grounded) d.setLastGood(world, tx, ty, tz);
 
         if (speedOn) {
-            double dx = to.getX() - from.getX(), dz = to.getZ() - from.getZ();
+            if (iceBelow(world, bx, ty, bz)) d.lastIce = now;
+            double dx = tx - from.getX(), dz = tz - from.getZ();
             d.windowDist += Math.sqrt(dx * dx + dz * dz);
-            if (exempt) d.windowExempt = true;
             if (now - d.windowStart >= 1000) {
                 double secs = (now - d.windowStart) / 1000.0;
                 double bps = d.windowDist / secs;
@@ -357,17 +371,17 @@ final class BehaviorChecks implements Listener {
                         d.fastWindows = 0;
                     }
                 } else d.fastWindows = 0;
-                d.windowStart = now;
-                d.windowDist = 0;
-                d.windowExempt = false;
+                d.resetWindow(now);
             }
         }
 
         if (flyOn) {
-            double dy = to.getY() - from.getY();
-            if (exempt || grounded || nearClimbOrFluid(to)) {
+            double dy = ty - from.getY();
+            if (grounded) {
                 d.hoverMoves = 0;
             } else if (dy > -0.03) {
+                // the 36-block climb/fluid scan only runs for moves that would count as hovering
+                if (nearClimbOrFluid(world, tx, ty, tz)) { d.hoverMoves = 0; return; }
                 if (++d.hoverMoves > maxHover) {
                     flag(p, d, "Fly", String.format(Locale.ROOT, "%d moves in the air, dy %.2f", d.hoverMoves, dy), 3);
                     setback(p, d);
@@ -387,38 +401,51 @@ final class BehaviorChecks implements Listener {
                 || p.hasPotionEffect(PotionEffectType.DOLPHINS_GRACE);
     }
 
-    private static boolean iceBelow(Location l) {
-        return Tag.ICE.isTagged(l.clone().add(0, -0.5, 0).getBlock().getType())
-                || Tag.ICE.isTagged(l.clone().add(0, -1.0, 0).getBlock().getType());
+    private static int floor(double v) {
+        int i = (int) v;
+        return v < i ? i - 1 : i;
     }
 
-    private static boolean nearSolid(Location l) {
-        for (int x = (int) Math.floor(l.getX() - 0.5); x <= (int) Math.floor(l.getX() + 0.5); x++)
-            for (int y = (int) Math.floor(l.getY() - 0.7); y <= (int) Math.floor(l.getY() + 0.2); y++)
-                for (int z = (int) Math.floor(l.getZ() - 0.5); z <= (int) Math.floor(l.getZ() + 0.5); z++) {
-                    Block b = l.getWorld().getBlockAt(x, y, z);
-                    if (b.getType().isSolid() || !b.isPassable()) return true;
+    private static boolean iceBelow(World w, int bx, double y, int bz) {
+        return Tag.ICE.isTagged(w.getType(bx, floor(y - 0.5), bz)) || Tag.ICE.isTagged(w.getType(bx, floor(y - 1.0), bz));
+    }
+
+    /** Any non-passable block around the feet. Reads block types only; builds a Block just for non-air. */
+    private static boolean nearSolid(World w, double x, double y, double z) {
+        int x0 = floor(x - 0.5), x1 = floor(x + 0.5), y0 = floor(y - 0.7), y1 = floor(y + 0.2);
+        int z0 = floor(z - 0.5), z1 = floor(z + 0.5);
+        for (int bx = x0; bx <= x1; bx++)
+            for (int by = y0; by <= y1; by++)
+                for (int bz = z0; bz <= z1; bz++) {
+                    Material m = w.getType(bx, by, bz);
+                    if (m.isAir()) continue;
+                    if (m.isSolid() || !w.getBlockAt(bx, by, bz).isPassable()) return true;
                 }
         return false;
     }
 
-    private static boolean nearClimbOrFluid(Location l) {
-        for (int x = -1; x <= 1; x++)
-            for (int y = -1; y <= 2; y++)
-                for (int z = -1; z <= 1; z++) {
-                    Block b = l.clone().add(x * 0.6, y, z * 0.6).getBlock();
-                    Material m = b.getType();
-                    if (b.isLiquid() || Tag.CLIMBABLE.isTagged(m) || m == Material.COBWEB || m == Material.POWDER_SNOW
-                            || m == Material.SCAFFOLDING || m == Material.BUBBLE_COLUMN || m == Material.SLIME_BLOCK
-                            || m == Material.HONEY_BLOCK || m == Material.SWEET_BERRY_BUSH) return true;
+    private static final java.util.Set<Material> CLIMB_OR_FLUID = java.util.EnumSet.of(
+            Material.WATER, Material.LAVA, Material.COBWEB, Material.POWDER_SNOW, Material.SCAFFOLDING,
+            Material.BUBBLE_COLUMN, Material.SLIME_BLOCK, Material.HONEY_BLOCK, Material.SWEET_BERRY_BUSH);
+
+    /** Same area as before (0.6 blocks around, 1 below to 2 above), but each block is read once. */
+    private static boolean nearClimbOrFluid(World w, double x, double y, double z) {
+        int x0 = floor(x - 0.6), x1 = floor(x + 0.6), y0 = floor(y - 1), y1 = floor(y + 2);
+        int z0 = floor(z - 0.6), z1 = floor(z + 0.6);
+        for (int bx = x0; bx <= x1; bx++)
+            for (int by = y0; by <= y1; by++)
+                for (int bz = z0; bz <= z1; bz++) {
+                    Material m = w.getType(bx, by, bz);
+                    if (m.isAir()) continue;
+                    if (CLIMB_OR_FLUID.contains(m) || Tag.CLIMBABLE.isTagged(m)) return true;
                 }
         return false;
     }
 
     private void setback(Player p, Data d) {
-        Location back = d.lastGood;
+        Location back = d.lastGood();
         if (back == null || back.getWorld() != p.getWorld()) return;
-        Location dest = back.clone();
+        Location dest = back;
         dest.setYaw(p.getLocation().getYaw());
         dest.setPitch(p.getLocation().getPitch());
         p.teleportAsync(dest);
@@ -446,7 +473,10 @@ final class BehaviorChecks implements Listener {
         volatile Vector kbDir;
         volatile double kbMax;
         UUID lastTarget;
-        Location lastGood, breakBlock;
+        Location breakBlock;
+        /** Last safe spot, kept as plain numbers so standing on the ground allocates nothing. */
+        World lgWorld;
+        double lgX, lgY, lgZ;
         final ArrayDeque<Long> places = new ArrayDeque<>();
         long windowStart = System.currentTimeMillis();
         double windowDist;
@@ -455,10 +485,22 @@ final class BehaviorChecks implements Listener {
         final ArrayDeque<Long> hits = new ArrayDeque<>();
 
         Data(Player p) {
-            lastGood = p.getLocation();
+            setLastGood(p.getLocation());
         }
 
         void grace(long ms) { graceUntil = Math.max(graceUntil, System.currentTimeMillis() + ms); }
+
+        void setLastGood(World w, double x, double y, double z) { lgWorld = w; lgX = x; lgY = y; lgZ = z; }
+
+        void setLastGood(Location l) { if (l != null) setLastGood(l.getWorld(), l.getX(), l.getY(), l.getZ()); }
+
+        Location lastGood() { return lgWorld == null ? null : new Location(lgWorld, lgX, lgY, lgZ); }
+
+        void resetWindow(long now) {
+            windowStart = now;
+            windowDist = 0;
+            windowExempt = false;
+        }
 
         void resetMovement() {
             windowStart = System.currentTimeMillis();

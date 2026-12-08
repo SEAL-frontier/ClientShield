@@ -62,8 +62,25 @@ public final class ClientShield extends JavaPlugin implements Listener {
     private BehaviorChecks behavior;
     private String behaviorState = "off";
 
+    /** client == null marks a vanilla control line. */
     private record ProbeKey(String key, boolean keybind, String client) {
     }
+
+    /**
+     * Vanilla control lines. Every unmodified client resolves these in any language: the jump/inventory
+     * key bindings always show a key name (even "Not Bound" is translated), and the translations exist in
+     * every vanilla language file. A mod that blanks or freezes sign text to hide the client (anti
+     * translation-probe mods) sends them back raw or empty, which tells us the probe is being blocked.
+     */
+    private static final List<ProbeKey> CONTROLS = List.of(
+            new ProbeKey("key.jump", true, null),
+            new ProbeKey("key.inventory", false, null),
+            new ProbeKey("key.sneak", true, null),
+            new ProbeKey("gui.done", false, null));
+    private boolean controlOn, alertNoAnswer;
+    /** alert | kick | punish */
+    private String blockedAction;
+    private String blockedKickMessage, blockedAlert;
     private boolean probeEnabled, skipBedrock, logFile;
     private long probeDelayTicks, probeTimeoutMs;
     private String alertFormat, behaviorFormat;
@@ -159,6 +176,13 @@ public final class ClientShield extends JavaPlugin implements Listener {
         probeEnabled = c.getBoolean("probe.enabled", true);
         probeDelayTicks = Math.max(1, Math.round(c.getDouble("probe.delay-seconds", 6) * 20));
         probeTimeoutMs = Math.round(c.getDouble("probe.timeout-seconds", 4) * 1000);
+        controlOn = c.getBoolean("probe.blocked.detect", true);
+        blockedAction = c.getString("probe.blocked.action", "alert").toLowerCase(Locale.ROOT);
+        blockedKickMessage = c.getString("probe.blocked.kick-message",
+                "<red>Please turn off mods that hide your client from the server (ExploitPreventer, OpSec, ...) to play here.</red>");
+        blockedAlert = c.getString("probe.blocked.alert",
+                "<dark_gray>[<gold>ClientShield</gold>]</dark_gray> <white>{player}</white> <gray>is blocking the client probe ({detail}) - action: {action}</gray>");
+        alertNoAnswer = c.getBoolean("probe.blocked.alert-no-answer", true);
         skipBedrock = c.getBoolean("skip-bedrock", true);
         alertFormat = c.getString("actions.alert", "[ClientShield] {player} is using {client} ({method}: {detail})");
         actionCommands = c.getStringList("actions.commands");
@@ -273,7 +297,13 @@ public final class ClientShield extends JavaPlugin implements Listener {
         Probe probe = new Probe();
         probe.requester = requester;
         List<ProbeKey> keys = new ArrayList<>(probeAll);
-        for (int i = 0; i < keys.size(); i += 4) probe.batches.add(keys.subList(i, Math.min(keys.size(), i + 4)));
+        // 3 hack keys + 1 vanilla control line per sign; the control must always come back resolved
+        int per = controlOn ? 3 : 4;
+        for (int i = 0, n = 0; i < keys.size(); i += per, n++) {
+            List<ProbeKey> b = new ArrayList<>(keys.subList(i, Math.min(keys.size(), i + per)));
+            if (controlOn) b.add(CONTROLS.get(n % CONTROLS.size()));
+            probe.batches.add(b);
+        }
         probes.put(p.getUniqueId(), probe);
         sendBatch(p, probe);
     }
@@ -320,6 +350,10 @@ public final class ClientShield extends JavaPlugin implements Listener {
                 probes.remove(p.getUniqueId());
                 lastResult.put(p.getUniqueId(), "no answer (probe " + (probe.index + 1) + "/" + probe.batches.size() + ")");
                 if (probe.requester != null) probe.requester.sendMessage("§e" + p.getName() + " did not answer the probe.");
+                // a vanilla client always answers; no answer is lag or a mod swallowing the sign packet.
+                // Only alert (never punish): a laggy connection looks the same.
+                if (alertNoAnswer && p.isOnline()) staffAlert(blockedAlert, p,
+                        "no reply to sign " + (probe.index + 1) + "/" + probe.batches.size() + ", ping " + p.getPing() + "ms", "alert only");
             }
         }, null, Math.max(2L, probeTimeoutMs / 50 + 1));
     }
@@ -340,6 +374,19 @@ public final class ClientShield extends JavaPlugin implements Listener {
             // a clean client echoes the raw key, but the sign may cut it short to fit the line width,
             // so a long-enough prefix of the key is still the raw key, not a translation or bound key
             boolean rawEcho = got.equals(k.key()) || (got.length() >= 8 && k.key().startsWith(got));
+            if (k.client() == null) {
+                // vanilla control: every unmodified client resolves it (any language, any key binding).
+                // Raw or blank means something on the client is rewriting the sign text.
+                if (got.isEmpty() || rawEcho) {
+                    probes.remove(p.getUniqueId());
+                    String info = (k.keybind() ? "keybind " : "") + k.key() + " -> " + (got.isEmpty() ? "blank" : "\"" + got + "\"");
+                    lastResult.put(p.getUniqueId(), "BLOCKED (" + info + ")");
+                    if (probe.requester != null) probe.requester.sendMessage("§6" + p.getName() + ": probe is being blocked (" + info + ")");
+                    probeBlocked(p, info);
+                    return;
+                }
+                continue;
+            }
             if (!got.isEmpty() && !rawEcho) {
                 found = k.client();
                 detail = (k.keybind() ? "keybind " : "") + k.key() + " -> \"" + got + "\"";
@@ -395,6 +442,32 @@ public final class ClientShield extends JavaPlugin implements Listener {
                         .replace("{offense}", off));
             }
         });
+    }
+
+    /** The client rewrote the vanilla control line: something is hiding it from the probe. */
+    private void probeBlocked(Player p, String detail) {
+        String action = switch (blockedAction) { case "kick", "punish" -> blockedAction; default -> "alert"; };
+        staffAlert(blockedAlert, p, detail, action);
+        if (logFile) writeLog(p.getName() + " | probe blocked | " + detail + " | action " + action);
+        switch (action) {
+            case "kick" -> {
+                Component m;
+                try { m = MiniMessage.miniMessage().deserialize(blockedKickMessage); } catch (Exception ex) { m = Component.text(blockedKickMessage); }
+                p.kick(m);
+            }
+            case "punish" -> detect(p, "probe blocker", "probe-blocked", detail);
+            default -> { }
+        }
+    }
+
+    private void staffAlert(String format, Player p, String detail, String action) {
+        String raw = format.replace("{player}", p.getName()).replace("{detail}", detail).replace("{action}", action);
+        Component msg;
+        try { msg = MiniMessage.miniMessage().deserialize(raw); } catch (Exception ex) { msg = Component.text(raw); }
+        getLogger().info(p.getName() + " probe: " + detail + " (" + action + ")");
+        for (Player staff : Bukkit.getOnlinePlayers()) {
+            if (staff.hasPermission("clientshield.alerts")) staff.sendMessage(msg);
+        }
     }
 
     private synchronized void writeLog(String line) {
