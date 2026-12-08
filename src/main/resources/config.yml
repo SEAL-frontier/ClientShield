@@ -74,6 +74,21 @@ probe:
     key.meteor-client.open-gui: Meteor
     key.meteor-client.open-commands: Meteor
     key.wurst.zoom: Wurst            # older Wurst builds registered their zoom key this way
+  # Some client mods (ExploitPreventer, OpSec, ...) stop the sign trick from working by sending the
+  # sign text back raw or blank. No server can stop a client from doing that, but it can notice it:
+  # every sign also carries one vanilla line (Jump key, Inventory, ...) that a normal client ALWAYS
+  # shows resolved. If that line comes back raw or blank, the probe is being blocked.
+  # Honest players also use these mods for privacy, so think before choosing kick/punish.
+  blocked:
+    detect: true
+    # alert  = tell staff and log it (default)
+    # kick   = kick with the message below (they can rejoin after turning the mod off)
+    # punish = count it as an offense and run the ban ladder
+    action: alert
+    kick-message: "<red>Please turn off mods that hide your client from the server (ExploitPreventer, OpSec, ...) to play here.</red>"
+    alert: "<dark_gray>[<gold>ClientShield</gold>]</dark_gray> <white>{player}</white> <gray>is blocking the client probe ({detail}) - action: {action}</gray>"
+    # Also tell staff when a player never answers the sign (a mod dropping it, or just lag). Alert only.
+    alert-no-answer: true
 
 # Built-in movement/combat checks (catch Wurst, LiquidBounce and closed-source clients by behaviour).
 behavior:
