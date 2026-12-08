@@ -17,6 +17,23 @@ Behaviour checks are set to `auto`: they switch themselves **off** when another 
 hits and set players back; they only run the ban ladder if you turn on `behavior.punish`.
 Bedrock (Geyser) players are skipped.
 
+### Probe blockers
+
+Some client mods (ExploitPreventer, OpSec, ...) stop the sign probe from working by sending the
+sign text back raw or blank. A server cannot stop a client from doing that, but it can notice it:
+every probe sign also carries one vanilla line (Jump key, Inventory, ...) that a normal client always
+shows resolved, in any language. If that line comes back raw or blank, the probe is being blocked.
+`probe.blocked.action` decides what happens: `alert` (default), `kick` or `punish`. Honest players
+also use these mods for privacy, so think before picking kick or punish. A blocker that only hides
+hack keys and leaves vanilla keys alone is not caught this way - that is what the behaviour checks
+(or your anti-cheat) are for.
+
+### Performance
+
+The behaviour checks only do work when a player actually moves (head turns are skipped), skip
+exempt players entirely, and read block types without building block objects. The probe and the
+brand/channel checks run only on join, so with behaviour checks off ClientShield costs almost nothing.
+
 ## Punishment ladder
 
 `actions.ladder` in `config.yml` runs console commands by offense number (kept per player in
